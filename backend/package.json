@@ -1,0 +1,17 @@
+{
+  "name": "community-hero-backend",
+  "version": "1.0.0",
+  "description": "Hyperlocal Problem Solver Backend",
+  "main": "server.js",
+  "scripts": {
+    "start": "nodemon server.js"
+  },
+  "dependencies": {
+    "community-hero-root": "file:..",
+    "cors": "^2.8.5",
+    "express": "^4.19.2"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.0"
+  }
+}
