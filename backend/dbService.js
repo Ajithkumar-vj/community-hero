@@ -2,20 +2,38 @@ const fs = require('fs').promises;
 const path = require('path');
 
 const dbPath = path.join(__dirname, 'data', 'db.json');
+const DEFAULT_ROLE = 'citizen';
+const VALID_ROLES = new Set(['citizen', 'worker', 'admin']);
 
-// Helper to read database
+function normalizeRole(role) {
+  return VALID_ROLES.has(role) ? role : DEFAULT_ROLE;
+}
+
+function publicUser(user) {
+  if (!user) return null;
+  const { passwordHash, ...safeUser } = user;
+  return {
+    ...safeUser,
+    role: normalizeRole(safeUser.role)
+  };
+}
+
+function ensureCollections(db) {
+  db.issues = db.issues || [];
+  db.users = db.users || [];
+  return db;
+}
+
 async function readDb() {
   try {
     const data = await fs.readFile(dbPath, 'utf8');
-    return JSON.parse(data);
+    return ensureCollections(JSON.parse(data));
   } catch (error) {
     console.error('Error reading DB, re-initializing...', error);
-    // If file doesn't exist, return empty template
     return { issues: [], users: [] };
   }
 }
 
-// Helper to write database
 async function writeDb(data) {
   try {
     await fs.mkdir(path.dirname(dbPath), { recursive: true });
@@ -25,23 +43,67 @@ async function writeDb(data) {
   }
 }
 
-// Database Service Interface
 const dbService = {
-  // Get all issues
   async getIssues() {
     const db = await readDb();
-    return db.issues || [];
+    return db.issues;
   },
 
-  // Get specific issue
   async getIssueById(id) {
     const db = await readDb();
     return db.issues.find(issue => issue.id === id) || null;
   },
 
-  // Create new issue
+  async findUserByUsername(username) {
+    const db = await readDb();
+    return db.users.find(user => user.username.toLowerCase() === String(username).toLowerCase()) || null;
+  },
+
+  async createUser({ username, passwordHash, role = DEFAULT_ROLE, displayName }) {
+    const db = await readDb();
+    if (db.users.some(user => user.username.toLowerCase() === username.toLowerCase())) {
+      throw new Error('Username already exists');
+    }
+
+    const safeRole = normalizeRole(role);
+    const user = {
+      username,
+      displayName: displayName || username,
+      avatar: safeRole === 'admin' ? 'Admin' : safeRole === 'worker' ? 'Worker' : 'Citizen',
+      role: safeRole,
+      passwordHash,
+      points: 10,
+      level: 1,
+      badges: [
+        {
+          id: 'badge-1',
+          name: 'First Steps',
+          description: 'Registered and joined the community helper network.',
+          icon: 'New',
+          unlockedAt: new Date().toISOString()
+        }
+      ],
+      completedIssuesCount: 0
+    };
+
+    db.users.push(user);
+    await writeDb(db);
+    return publicUser(user);
+  },
+
+  async setUserPassword(username, passwordHash) {
+    const db = await readDb();
+    const user = db.users.find(u => u.username.toLowerCase() === String(username).toLowerCase());
+    if (!user) throw new Error('User not found');
+    user.passwordHash = passwordHash;
+    user.role = normalizeRole(user.role);
+    await writeDb(db);
+    return publicUser(user);
+  },
+
   async createIssue(issueData) {
     const db = await readDb();
+    const reporter = issueData.reporter || 'api/ai/analyze';
     const newIssue = {
       id: `issue-${Date.now()}`,
       title: issueData.title,
@@ -51,10 +113,14 @@ const dbService = {
       priority: issueData.priority || 'Medium',
       latitude: parseFloat(issueData.latitude),
       longitude: parseFloat(issueData.longitude),
-      reporter: issueData.reporter || 'HeroCitizen',
+      reporter,
       createdAt: new Date().toISOString(),
-      upvotes: [issueData.reporter || 'HeroCitizen'], // reporter auto-upvotes
+      upvotes: [reporter],
       upvoteCount: 1,
+      fakeFlags: [],
+      fakeFlagCount: 0,
+      resolvedConfirmations: [],
+      resolvedConfirmationCount: 0,
       comments: [],
       image: issueData.image || 'default_issue',
       resolution: null
@@ -62,68 +128,115 @@ const dbService = {
 
     db.issues.push(newIssue);
     await writeDb(db);
-
-    // Award points to reporter (+15 points for reporting)
-    await this.awardPoints(issueData.reporter || 'HeroCitizen', 15);
-
+    await this.awardPoints(reporter, 15);
     return newIssue;
   },
 
-  // Verify/Upvote issue
   async verifyIssue(issueId, username) {
     const db = await readDb();
     const issueIndex = db.issues.findIndex(issue => issue.id === issueId);
-    
     if (issueIndex === -1) throw new Error('Issue not found');
+
     const issue = db.issues[issueIndex];
+    issue.upvotes = issue.upvotes || [];
+    issue.fakeFlags = issue.fakeFlags || [];
 
     if (issue.upvotes.includes(username)) {
-      // Remove upvote (toggle off)
       issue.upvotes = issue.upvotes.filter(user => user !== username);
       issue.upvoteCount = issue.upvotes.length;
       await writeDb(db);
       return issue;
     }
 
-    // Add upvote
     issue.upvotes.push(username);
+    issue.fakeFlags = issue.fakeFlags.filter(user => user !== username);
     issue.upvoteCount = issue.upvotes.length;
+    issue.fakeFlagCount = issue.fakeFlags.length;
 
-    // Check consensus threshold (e.g., if total upvotes >= 5, update to Verified)
     if (issue.status === 'Reported' && issue.upvoteCount >= 5) {
       issue.status = 'Verified';
     }
+    if (issue.status === 'Disputed' && issue.upvoteCount >= issue.fakeFlagCount) {
+      issue.status = issue.upvoteCount >= 5 ? 'Verified' : 'Reported';
+    }
 
     await writeDb(db);
-
-    // Award points to verifier (+5 points for verifying)
     await this.awardPoints(username, 5);
-
     return issue;
   },
 
-  // Resolve issue
+  async flagIssueFake(issueId, username) {
+    const db = await readDb();
+    const issueIndex = db.issues.findIndex(issue => issue.id === issueId);
+    if (issueIndex === -1) throw new Error('Issue not found');
+
+    const issue = db.issues[issueIndex];
+    if (issue.reporter === username) throw new Error('Reporter cannot flag their own report as fake');
+
+    issue.upvotes = issue.upvotes || [];
+    issue.fakeFlags = issue.fakeFlags || [];
+
+    if (issue.fakeFlags.includes(username)) {
+      issue.fakeFlags = issue.fakeFlags.filter(user => user !== username);
+    } else {
+      issue.fakeFlags.push(username);
+      issue.upvotes = issue.upvotes.filter(user => user !== username);
+    }
+
+    issue.upvoteCount = issue.upvotes.length;
+    issue.fakeFlagCount = issue.fakeFlags.length;
+
+    if (issue.status !== 'Resolved' && issue.fakeFlagCount >= 3 && issue.fakeFlagCount > issue.upvoteCount) {
+      issue.status = 'Disputed';
+    } else if (issue.status === 'Disputed' && issue.upvoteCount >= issue.fakeFlagCount) {
+      issue.status = issue.upvoteCount >= 5 ? 'Verified' : 'Reported';
+    }
+
+    await writeDb(db);
+    return issue;
+  },
+
+  async confirmResolved(issueId, username) {
+    const db = await readDb();
+    const issueIndex = db.issues.findIndex(issue => issue.id === issueId);
+    if (issueIndex === -1) throw new Error('Issue not found');
+
+    const issue = db.issues[issueIndex];
+    if (issue.status !== 'Resolved') throw new Error('Only resolved issues can be confirmed');
+
+    issue.resolvedConfirmations = issue.resolvedConfirmations || [];
+    if (issue.resolvedConfirmations.includes(username)) {
+      issue.resolvedConfirmations = issue.resolvedConfirmations.filter(user => user !== username);
+    } else {
+      issue.resolvedConfirmations.push(username);
+      await this.awardPoints(username, 3);
+    }
+
+    issue.resolvedConfirmationCount = issue.resolvedConfirmations.length;
+    await writeDb(db);
+    return issue;
+  },
+
   async resolveIssue(issueId, username, resolutionNotes, resolutionImage) {
     const db = await readDb();
     const issueIndex = db.issues.findIndex(issue => issue.id === issueId);
-    
     if (issueIndex === -1) throw new Error('Issue not found');
-    const issue = db.issues[issueIndex];
 
+    const issue = db.issues[issueIndex];
     issue.status = 'Resolved';
+    issue.resolvedConfirmations = issue.resolvedConfirmations || [];
+    issue.resolvedConfirmationCount = issue.resolvedConfirmations.length;
     issue.resolution = {
       resolvedBy: username,
       resolvedAt: new Date().toISOString(),
-      notes: resolutionNotes || 'Issue verified as resolved by the community.',
+      notes: resolutionNotes || 'Issue closed by an authorized worker.',
       image: resolutionImage || 'resolved_default'
     };
 
     await writeDb(db);
-
-    // Award massive points to resolver (+50 points for resolving)
     await this.awardPoints(username, 50);
+    await this.incrementCompletedIssues(username);
 
-    // Award bonus points to reporter (+10 points for reporting a successfully resolved issue)
     if (issue.reporter) {
       await this.awardPoints(issue.reporter, 10);
     }
@@ -131,41 +244,36 @@ const dbService = {
     return issue;
   },
 
-  // Add Comment to issue
   async addComment(issueId, username, text) {
     const db = await readDb();
     const issueIndex = db.issues.findIndex(issue => issue.id === issueId);
-    
     if (issueIndex === -1) throw new Error('Issue not found');
-    const issue = db.issues[issueIndex];
 
+    const issue = db.issues[issueIndex];
+    issue.comments = issue.comments || [];
     const newComment = {
       id: `comment-${Date.now()}`,
       user: username,
-      text: text,
+      text,
       createdAt: new Date().toISOString()
     };
 
     issue.comments.push(newComment);
     await writeDb(db);
-
-    // Award points to commenter (+2 points for contributing to discussion)
     await this.awardPoints(username, 2);
-
     return newComment;
   },
 
-  // Get user details
   async getUser(username) {
     const db = await readDb();
     let user = db.users.find(u => u.username === username);
-    
+
     if (!user) {
-      // Create user if not exist
       user = {
-        username: username,
+        username,
         displayName: username,
-        avatar: '👤',
+        avatar: 'Citizen',
+        role: DEFAULT_ROLE,
         points: 10,
         level: 1,
         badges: [
@@ -173,7 +281,7 @@ const dbService = {
             id: 'badge-1',
             name: 'First Steps',
             description: 'Registered and joined the community helper network.',
-            icon: '🌱',
+            icon: 'New',
             unlockedAt: new Date().toISOString()
           }
         ],
@@ -182,63 +290,57 @@ const dbService = {
       db.users.push(user);
       await writeDb(db);
     }
-    return user;
+
+    user.role = normalizeRole(user.role);
+    return publicUser(user);
   },
 
-  // Update user profile details
   async updateUser(username, updateData) {
     const db = await readDb();
     const userIndex = db.users.findIndex(u => u.username === username);
     if (userIndex === -1) throw new Error('User not found');
-    
+
     db.users[userIndex] = {
       ...db.users[userIndex],
-      ...updateData
+      ...updateData,
+      role: normalizeRole(db.users[userIndex].role)
     };
-    
+
     await writeDb(db);
-    return db.users[userIndex];
+    return publicUser(db.users[userIndex]);
   },
 
-  // Award points & calculate level + badges
   async awardPoints(username, pointsToAdd) {
     const db = await readDb();
     const userIndex = db.users.findIndex(u => u.username === username);
-    if (userIndex === -1) return; // User might not exist yet if it's a seed or admin user
+    if (userIndex === -1) return;
 
     const user = db.users[userIndex];
-    user.points += pointsToAdd;
-
-    // Calculate level (every 100 points is a level, e.g. Lvl 1: 0-99, Lvl 2: 100-199, etc.)
-    const oldLevel = user.level;
+    user.points = (user.points || 0) + pointsToAdd;
+    const oldLevel = user.level || 1;
     const newLevel = Math.max(1, Math.floor(user.points / 100) + 1);
-    
+
     if (newLevel > oldLevel) {
       user.level = newLevel;
-      // Triggers level up notification in the system
     }
 
-    // Award badges based on point milestones if they don't have them
     const badges = user.badges || [];
-    
-    // Level 3 badge: Local Savior
     if (user.points >= 200 && !badges.some(b => b.id === 'badge-4')) {
       badges.push({
         id: 'badge-4',
         name: 'Local Savior',
         description: 'Earned over 200 points assisting neighbors.',
-        icon: '🌟',
+        icon: 'Star',
         unlockedAt: new Date().toISOString()
       });
     }
 
-    // Level 5 badge: Community Champion
     if (user.points >= 400 && !badges.some(b => b.id === 'badge-5')) {
       badges.push({
         id: 'badge-5',
         name: 'Community Champion',
         description: 'Reached elite status in the community solving network.',
-        icon: '👑',
+        icon: 'Crown',
         unlockedAt: new Date().toISOString()
       });
     }
@@ -247,12 +349,54 @@ const dbService = {
     await writeDb(db);
   },
 
-  // Get leaderboard
+  async incrementCompletedIssues(username) {
+    const db = await readDb();
+    const user = db.users.find(u => u.username === username);
+    if (!user) return;
+    user.completedIssuesCount = (user.completedIssuesCount || 0) + 1;
+    await writeDb(db);
+  },
+
   async getLeaderboard() {
     const db = await readDb();
-    // Sort users descending by points
-    const sorted = [...db.users].sort((a, b) => b.points - a.points);
-    return sorted;
+    return [...db.users].map(publicUser).sort((a, b) => b.points - a.points);
+  },
+
+  async getHotspots() {
+    const db = await readDb();
+    const buckets = new Map();
+
+    db.issues
+      .filter(issue => issue.status !== 'Resolved')
+      .forEach(issue => {
+        const lat = Number(issue.latitude);
+        const lng = Number(issue.longitude);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+        const key = `${lat.toFixed(2)},${lng.toFixed(2)}`;
+        const hotspot = buckets.get(key) || {
+          id: `hotspot-${key}`,
+          latitude: Number(lat.toFixed(2)),
+          longitude: Number(lng.toFixed(2)),
+          count: 0,
+          highPriorityCount: 0,
+          categories: {}
+        };
+
+        hotspot.count += 1;
+        if (issue.priority === 'High') hotspot.highPriorityCount += 1;
+        hotspot.categories[issue.category] = (hotspot.categories[issue.category] || 0) + 1;
+        buckets.set(key, hotspot);
+      });
+
+    return [...buckets.values()]
+      .map(hotspot => ({
+        ...hotspot,
+        score: hotspot.count + hotspot.highPriorityCount * 2,
+        topCategory: Object.entries(hotspot.categories).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Mixed'
+      }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 5);
   }
 };
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   LayoutDashboard, 
   Map as MapIcon, 
@@ -16,7 +16,11 @@ import {
   TrendingUp,
   AlertTriangle,
   Smile,
-  ShieldAlert
+  ShieldAlert,
+  LogOut,
+  KeyRound,
+  UserPlus,
+  Flame
 } from 'lucide-react';
 import L from 'leaflet';
 import { Chart, registerables } from 'chart.js';
@@ -36,12 +40,130 @@ function getCategoryConfig(category) {
   return CATEGORY_MAP[category] || { emoji: '📍', color: 'var(--color-primary)', class: 'cat-Infrastructure' };
 }
 
+function getAvatarLabel(avatar, fallbackName = '') {
+  const rawAvatar = String(avatar || '').trim();
+  const rawFallback = String(fallbackName || '').trim();
+
+  if (rawAvatar && /\p{Extended_Pictographic}/u.test(rawAvatar)) {
+    return rawAvatar;
+  }
+
+  const source = rawAvatar || rawFallback || '?';
+  const words = source.match(/[a-zA-Z0-9]+/g) || [];
+
+  if (words.length > 1) {
+    return words.slice(0, 2).map((word) => word[0]).join('').toUpperCase();
+  }
+
+  return source.slice(0, 2).toUpperCase();
+}
+
+function formatRelativeTime(value) {
+  const time = new Date(value).getTime();
+  if (!Number.isFinite(time)) return 'Recently';
+
+  const diffMs = Date.now() - time;
+  const diffMinutes = Math.max(0, Math.floor(diffMs / 60000));
+
+  if (diffMinutes < 1) return 'Just now';
+  if (diffMinutes < 60) return `${diffMinutes} min ago`;
+
+  const diffHours = Math.floor(diffMinutes / 60);
+  if (diffHours < 24) return `${diffHours} hr ago`;
+
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays < 7) return `${diffDays} day${diffDays === 1 ? '' : 's'} ago`;
+
+  return new Date(value).toLocaleDateString();
+}
+
+function buildActivityFeed(issues, leaderboard) {
+  const activities = [];
+
+  issues.forEach((issue) => {
+    activities.push({
+      id: `${issue.id}-created`,
+      icon: 'NEW',
+      title: `${issue.reporter || 'A neighbor'} reported ${issue.title}`,
+      time: issue.createdAt,
+      status: issue.category
+    });
+
+    if (issue.status === 'Resolved' && issue.resolution?.resolvedAt) {
+      activities.push({
+        id: `${issue.id}-resolved`,
+        icon: 'FIX',
+        title: `${issue.resolution.resolvedBy || 'A hero'} resolved ${issue.title}`,
+        time: issue.resolution.resolvedAt,
+        status: 'Resolved'
+      });
+    }
+
+    if ((issue.upvoteCount || 0) >= 3) {
+      activities.push({
+        id: `${issue.id}-votes`,
+        icon: 'VOTE',
+        title: `${issue.title} reached ${issue.upvoteCount} community verifications`,
+        time: issue.createdAt,
+        status: issue.status
+      });
+    }
+
+    if ((issue.resolvedConfirmationCount || 0) > 0) {
+      activities.push({
+        id: `${issue.id}-confirmed`,
+        icon: 'OK',
+        title: `${issue.resolvedConfirmationCount} neighbor${issue.resolvedConfirmationCount === 1 ? '' : 's'} confirmed ${issue.title} was resolved`,
+        time: issue.resolution?.resolvedAt || issue.createdAt,
+        status: 'Confirmed'
+      });
+    }
+
+    (issue.comments || []).forEach((comment) => {
+      activities.push({
+        id: `${issue.id}-${comment.id}`,
+        icon: 'COM',
+        title: `${comment.user} commented on ${issue.title}`,
+        time: comment.createdAt,
+        status: 'Discussion'
+      });
+    });
+  });
+
+  leaderboard.forEach((user) => {
+    (user.badges || []).forEach((badge) => {
+      if (!badge.unlockedAt) return;
+      activities.push({
+        id: `${user.username}-${badge.id}`,
+        icon: 'BAD',
+        title: `${user.displayName || user.username} unlocked ${badge.name}`,
+        time: badge.unlockedAt,
+        status: 'Badge'
+      });
+    });
+  });
+
+  return activities
+    .filter((activity) => activity.time)
+    .sort((a, b) => new Date(b.time) - new Date(a.time))
+    .slice(0, 8);
+}
+
 export default function App() {
   // Navigation & View State
   const [currentView, setCurrentView] = useState('dashboard');
   const [issues, setIssues] = useState([]);
   const [currentUser, setCurrentUser] = useState(null);
   const [leaderboard, setLeaderboard] = useState([]);
+  const [hotspots, setHotspots] = useState([]);
+  const [authToken, setAuthToken] = useState(() => localStorage.getItem('communityHeroToken') || '');
+  const [authMode, setAuthMode] = useState('login');
+  const [authForm, setAuthForm] = useState({
+    username: 'HeroCitizen',
+    password: 'password123',
+    displayName: '',
+    role: 'citizen'
+  });
   
   // Modals & Details State
   const [selectedIssue, setSelectedIssue] = useState(null);
@@ -82,9 +204,59 @@ export default function App() {
   // ----------------------------------------------------
   useEffect(() => {
     fetchIssues();
-    fetchUser('HeroCitizen');
     fetchLeaderboard();
-  }, []);
+    fetchHotspots();
+    if (authToken) fetchCurrentUser();
+  }, [authToken]);
+
+  const canReport = currentUser && ['citizen', 'admin'].includes(currentUser.role);
+  const canClose = currentUser && ['worker', 'admin'].includes(currentUser.role);
+  const canValidate = currentUser && ['citizen', 'admin'].includes(currentUser.role);
+  const canCreateUsers = currentUser && ['admin', 'worker'].includes(currentUser.role);
+  const isManagedUserCreate = currentView === 'login' && canCreateUsers;
+  const activityFeed = useMemo(() => buildActivityFeed(issues, leaderboard), [issues, leaderboard]);
+  const signupRoleOptions = useMemo(() => {
+    if (currentUser?.role === 'admin') {
+      return [
+        { value: 'citizen', label: 'Citizen' },
+        { value: 'worker', label: 'Worker' },
+        { value: 'admin', label: 'Admin' }
+      ];
+    }
+    if (currentUser?.role === 'worker') {
+      return [
+        { value: 'citizen', label: 'Citizen' },
+        { value: 'worker', label: 'Worker' }
+      ];
+    }
+    return [{ value: 'citizen', label: 'Citizen' }];
+  }, [currentUser?.role]);
+
+  useEffect(() => {
+    if (!signupRoleOptions.some(option => option.value === authForm.role)) {
+      setAuthForm(prev => ({ ...prev, role: signupRoleOptions[0].value }));
+    }
+  }, [authForm.role, signupRoleOptions]);
+
+  useEffect(() => {
+    if (isManagedUserCreate && authMode !== 'signup') {
+      setAuthMode('signup');
+    }
+  }, [authMode, isManagedUserCreate]);
+
+  const apiFetch = async (url, options = {}) => {
+    const headers = {
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+      ...(options.headers || {})
+    };
+    const res = await fetch(url, { ...options, headers });
+    if (res.status === 401) {
+      handleLogout();
+      throw new Error('Session expired. Please log in again.');
+    }
+    return res;
+  };
 
   const fetchIssues = async () => {
     try {
@@ -102,10 +274,11 @@ export default function App() {
     }
   };
 
-  const fetchUser = async (username) => {
+  const fetchCurrentUser = async () => {
     try {
-      const res = await fetch(`/api/users/${username}`);
+      const res = await apiFetch('/api/auth/me');
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Profile failed');
       setCurrentUser(data);
     } catch (error) {
       showToast('Error loading user profile', 'error');
@@ -120,6 +293,63 @@ export default function App() {
     } catch (error) {
       showToast('Error loading leaderboard', 'error');
     }
+  };
+
+  const fetchHotspots = async () => {
+    try {
+      const res = await fetch('/api/dashboard/hotspots');
+      const data = await res.json();
+      setHotspots(data);
+    } catch (error) {
+      showToast('Error loading hotspot analysis', 'error');
+    }
+  };
+
+  const handleAuthSubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const payload = authMode === 'signup'
+        ? { ...authForm, role: authForm.role || signupRoleOptions[0].value }
+        : { username: authForm.username, password: authForm.password };
+      const res = await fetch(`/api/auth/${authMode}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authMode === 'signup' && authToken ? { Authorization: `Bearer ${authToken}` } : {})
+        },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Authentication failed');
+
+      if (authMode === 'signup' && currentUser) {
+        setAuthForm(prev => ({
+          ...prev,
+          username: '',
+          password: '',
+          displayName: '',
+          role: signupRoleOptions[0].value
+        }));
+        await fetchLeaderboard();
+      } else {
+        localStorage.setItem('communityHeroToken', data.token);
+        setAuthToken(data.token);
+        setCurrentUser(data.user);
+        setCurrentView('dashboard');
+      }
+
+      showToast(authMode === 'signup' ? 'Account created' : 'Logged in', 'success');
+    } catch (error) {
+      showToast(error.message, 'error');
+    }
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem('communityHeroToken');
+    setAuthToken('');
+    setCurrentUser(null);
+    setSelectedIssue(null);
+    setCurrentView('dashboard');
   };
 
   // Toast Helper
@@ -138,22 +368,52 @@ export default function App() {
   const handleVerify = async (issueId) => {
     if (!currentUser) return;
     try {
-      const res = await fetch(`/api/issues/${issueId}/verify`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: currentUser.username })
-      });
+      const res = await apiFetch(`/api/issues/${issueId}/verify`, { method: 'POST' });
       const updatedIssue = await res.json();
-      
-      // Update issues list & user stats
+      if (!res.ok) throw new Error(updatedIssue.error || 'Action failed');
+
       await fetchIssues();
-      await fetchUser(currentUser.username);
+      await fetchCurrentUser();
       await fetchLeaderboard();
+      await fetchHotspots();
       
       const didUpvote = updatedIssue.upvotes.includes(currentUser.username);
       showToast(didUpvote ? 'Report verified! +5 Hero Points earned' : 'Verification removed', 'success');
     } catch (error) {
-      showToast('Action failed', 'error');
+      showToast(error.message || 'Action failed', 'error');
+    }
+  };
+
+  const handleFlagFake = async (issueId) => {
+    if (!currentUser) return;
+    try {
+      const res = await apiFetch(`/api/issues/${issueId}/flag-fake`, { method: 'POST' });
+      const updatedIssue = await res.json();
+      if (!res.ok) throw new Error(updatedIssue.error || 'Flag failed');
+
+      await fetchIssues();
+      await fetchHotspots();
+      const didFlag = updatedIssue.fakeFlags?.includes(currentUser.username);
+      showToast(didFlag ? 'Report flagged for review' : 'Fake flag removed', 'success');
+    } catch (error) {
+      showToast(error.message || 'Flag failed', 'error');
+    }
+  };
+
+  const handleConfirmResolved = async (issueId) => {
+    if (!currentUser) return;
+    try {
+      const res = await apiFetch(`/api/issues/${issueId}/confirm-resolved`, { method: 'POST' });
+      const updatedIssue = await res.json();
+      if (!res.ok) throw new Error(updatedIssue.error || 'Confirmation failed');
+
+      await fetchIssues();
+      await fetchCurrentUser();
+      await fetchLeaderboard();
+      const didConfirm = updatedIssue.resolvedConfirmations?.includes(currentUser.username);
+      showToast(didConfirm ? 'Resolution confirmed! +3 Hero Points earned' : 'Resolution confirmation removed', 'success');
+    } catch (error) {
+      showToast(error.message || 'Confirmation failed', 'error');
     }
   };
 
@@ -161,24 +421,25 @@ export default function App() {
     e.preventDefault();
     if (!currentUser || !selectedIssue) return;
     try {
-      const res = await fetch(`/api/issues/${selectedIssue.id}/resolve`, {
+      const res = await apiFetch(`/api/issues/${selectedIssue.id}/resolve`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          username: currentUser.username,
           notes: resNotes,
           image: resImage
         })
       });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to resolve issue');
       
       await fetchIssues();
-      await fetchUser(currentUser.username);
+      await fetchCurrentUser();
       await fetchLeaderboard();
+      await fetchHotspots();
       
       setResNotes('');
       showToast('Issue marked as resolved! +50 Hero Points earned', 'success');
     } catch (error) {
-      showToast('Failed to resolve issue', 'error');
+      showToast(error.message || 'Failed to resolve issue', 'error');
     }
   };
 
@@ -186,21 +447,21 @@ export default function App() {
     e.preventDefault();
     if (!currentUser || !selectedIssue || !commentText.trim()) return;
     try {
-      const res = await fetch(`/api/issues/${selectedIssue.id}/comments`, {
+      const res = await apiFetch(`/api/issues/${selectedIssue.id}/comments`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          username: currentUser.username,
           text: commentText
         })
       });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Comment failed');
       
       await fetchIssues();
-      await fetchUser(currentUser.username);
+      await fetchCurrentUser();
       setCommentText('');
       showToast('Comment posted! +2 Hero Points earned', 'success');
     } catch (error) {
-      showToast('Comment failed', 'error');
+      showToast(error.message || 'Comment failed', 'error');
     }
   };
 
@@ -213,19 +474,19 @@ export default function App() {
     setIsAnalyzing(true);
     setAiSuggestion(null);
     try {
-      const res = await fetch('/api/ai/analyze', {
+      const res = await apiFetch('/api/ai/analyze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title: newTitle, description: newDesc })
       });
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'AI service unavailable');
       
       setAiSuggestion(data);
       setNewCat(data.category);
       setNewPriority(data.priority);
       showToast('AI analysis complete! Auto-filled category & priority', 'success');
     } catch (error) {
-      showToast('AI service unavailable', 'error');
+      showToast(error.message || 'AI service unavailable', 'error');
     } finally {
       setIsAnalyzing(false);
     }
@@ -237,11 +498,14 @@ export default function App() {
       showToast('Please fill in title and description', 'error');
       return;
     }
+    if (!canReport) {
+      showToast('Only citizens and admins can submit public reports', 'error');
+      return;
+    }
 
     try {
-      const res = await fetch('/api/issues', {
+      const res = await apiFetch('/api/issues', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title: newTitle,
           description: newDesc,
@@ -249,7 +513,6 @@ export default function App() {
           priority: newPriority,
           latitude: newLat,
           longitude: newLng,
-          reporter: currentUser.username,
           image: newImage || 'default_issue'
         })
       });
@@ -266,8 +529,9 @@ export default function App() {
         setAiSuggestion(null);
         
         await fetchIssues();
-        await fetchUser(currentUser.username);
+        await fetchCurrentUser();
         await fetchLeaderboard();
+        await fetchHotspots();
         
         setCurrentView('map'); // switch to map to see the report
       } else {
@@ -322,12 +586,16 @@ export default function App() {
       options: {
         responsive: true,
         maintainAspectRatio: false,
+        cutout: '58%',
+        radius: '78%',
         plugins: {
           legend: {
             position: 'right',
             labels: {
               color: '#94a3b8',
-              font: { family: 'Inter', size: 12 }
+              boxWidth: 28,
+              padding: 12,
+              font: { family: 'Inter', size: 11 }
             }
           }
         }
@@ -514,7 +782,18 @@ export default function App() {
 
           <div 
             class={`nav-item ${currentView === 'report' ? 'active' : ''}`}
-            onClick={() => setCurrentView('report')}
+            onClick={() => {
+              if (currentUser) {
+                if (canReport) {
+                  setCurrentView('report');
+                } else {
+                  showToast('Only citizens and admins can submit reports', 'error');
+                }
+              } else {
+                showToast('Please sign in to report issues', 'info');
+                setCurrentView('login');
+              }
+            }}
             id="nav-report"
           >
             <PlusCircle size={18} />
@@ -530,14 +809,37 @@ export default function App() {
             <span>Leaderboard</span>
           </div>
 
-          <div 
-            class={`nav-item ${currentView === 'profile' ? 'active' : ''}`}
-            onClick={() => setCurrentView('profile')}
-            id="nav-profile"
-          >
-            <User size={18} />
-            <span>My Hero Profile</span>
-          </div>
+          {currentUser ? (
+            <>
+              <div
+                class={`nav-item ${currentView === 'profile' ? 'active' : ''}`}
+                onClick={() => setCurrentView('profile')}
+                id="nav-profile"
+              >
+                <User size={18} />
+                <span>My Profile</span>
+              </div>
+              {['admin', 'worker'].includes(currentUser.role) && (
+                <div
+                  class={`nav-item ${currentView === 'login' && authMode === 'signup' ? 'active' : ''}`}
+                  onClick={() => { setAuthMode('signup'); setCurrentView('login'); }}
+                  id="nav-create-user"
+                >
+                  <UserPlus size={18} />
+                  <span>Create User</span>
+                </div>
+              )}
+            </>
+          ) : (
+            <div
+              class={`nav-item ${currentView === 'login' ? 'active' : ''}`}
+              onClick={() => setCurrentView('login')}
+              id="nav-login"
+            >
+              <User size={18} />
+              <span>Sign In / Sign Up</span>
+            </div>
+          )}
         </nav>
 
         <div class="sidebar-footer">
@@ -556,19 +858,124 @@ export default function App() {
             <span class="header-tagline">Bengaluru Core Region</span>
           </div>
 
-          {currentUser && (
+          {currentUser ? (
             <div class="user-profile-widget" id="user-widget">
-              <div class="user-avatar">{currentUser.avatar}</div>
+              <div class="user-avatar">{getAvatarLabel(currentUser.avatar, currentUser.displayName)}</div>
               <div class="user-details">
                 <span class="user-name">{currentUser.displayName}</span>
                 <div class="user-meta-stats">
+                  <span class="role-pill">{currentUser.role}</span>
                   <span class="hero-level-badge">Lvl {currentUser.level}</span>
                   <span class="hero-points-badge">★ {currentUser.points} pts</span>
                 </div>
               </div>
+              <button class="icon-btn" onClick={handleLogout} title="Logout">
+                <LogOut size={17} />
+              </button>
             </div>
+          ) : (
+            <button
+              class="btn btn-primary"
+              style={{ padding: '8px 16px', fontSize: '0.85rem' }}
+              onClick={() => setCurrentView('login')}
+              id="header-login-btn"
+            >
+              Sign In
+            </button>
           )}
         </header>
+
+        {/* ----------------------------------------------------
+            LOGIN VIEW (GUEST ACCESS)
+            ---------------------------------------------------- */}
+        {currentView === 'login' && (
+          <div class="page-container" style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: 'calc(100vh - 120px)' }}>
+            <form class="glass-panel auth-panel" onSubmit={handleAuthSubmit} style={{ margin: '0 auto' }}>
+              <div class="logo-section auth-logo">
+                <div class="logo-icon"><Sparkles size={20} /></div>
+                <span class="logo-text">HERO PORTAL</span>
+              </div>
+
+              {isManagedUserCreate ? (
+                <div class="auth-mode-title">
+                  <UserPlus size={18} />
+                  <span>Create User</span>
+                </div>
+              ) : (
+                <div class="auth-tabs">
+                  <button type="button" class={`auth-tab ${authMode === 'login' ? 'active' : ''}`} onClick={() => setAuthMode('login')}>
+                    <KeyRound size={16} />
+                    <span>Login</span>
+                  </button>
+                  <button type="button" class={`auth-tab ${authMode === 'signup' ? 'active' : ''}`} onClick={() => setAuthMode('signup')}>
+                    <UserPlus size={16} />
+                    <span>Signup</span>
+                  </button>
+                </div>
+              )}
+
+              <div class="form-group">
+                <label htmlFor="auth-username">Username</label>
+                <input
+                  id="auth-username"
+                  class="form-control"
+                  value={authForm.username}
+                  onChange={(e) => setAuthForm(prev => ({ ...prev, username: e.target.value }))}
+                  required
+                />
+              </div>
+
+              {authMode === 'signup' && (
+                <>
+                  <div class="form-group">
+                    <label htmlFor="auth-display">Display name</label>
+                    <input
+                      id="auth-display"
+                      class="form-control"
+                      value={authForm.displayName}
+                      onChange={(e) => setAuthForm(prev => ({ ...prev, displayName: e.target.value }))}
+                    />
+                  </div>
+
+                  {signupRoleOptions.length > 1 ? (
+                    <div class="form-group">
+                      <label htmlFor="auth-role">Role</label>
+                      <select
+                        id="auth-role"
+                        class="form-control"
+                        value={authForm.role}
+                        onChange={(e) => setAuthForm(prev => ({ ...prev, role: e.target.value }))}
+                      >
+                        {signupRoleOptions.map(option => (
+                          <option key={option.value} value={option.value}>{option.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : (
+                    <input type="hidden" value="citizen" readOnly />
+                  )}
+                </>
+              )}
+
+              <div class="form-group">
+                <label htmlFor="auth-password">Password</label>
+                <input
+                  id="auth-password"
+                  type="password"
+                  class="form-control"
+                  value={authForm.password}
+                  onChange={(e) => setAuthForm(prev => ({ ...prev, password: e.target.value }))}
+                  minLength={8}
+                  required
+                />
+              </div>
+
+              <button type="submit" class="btn btn-primary" style={{ width: '100%' }}>
+                {isManagedUserCreate ? 'Create User' : authMode === 'signup' ? 'Create Account' : 'Login'}
+              </button>
+            </form>
+          </div>
+        )}
 
         {/* ----------------------------------------------------
             DASHBOARD VIEW
@@ -616,6 +1023,31 @@ export default function App() {
               </div>
             </div>
 
+            <div class="glass-panel hotspot-panel">
+              <div class="chart-header">
+                <h3 class="chart-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Flame size={18} />
+                  Predictive Hotspots
+                </h3>
+                <span style={{ fontSize: '0.8rem', color: 'var(--text-low)' }}>Active clusters weighted by urgency</span>
+              </div>
+              <div class="hotspot-list">
+                {hotspots.length === 0 ? (
+                  <div style={{ color: 'var(--text-low)', fontSize: '0.85rem' }}>No active hotspots detected.</div>
+                ) : (
+                  hotspots.map(hotspot => (
+                    <div key={hotspot.id} class="hotspot-row">
+                      <div>
+                        <div class="hotspot-title">{hotspot.topCategory}</div>
+                        <div class="hotspot-meta">{hotspot.latitude}, {hotspot.longitude} • {hotspot.count} active reports • {hotspot.highPriorityCount} high priority</div>
+                      </div>
+                      <span class="hotspot-score">Score {hotspot.score}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
             {/* Main Splits: Analytics Chart & Recent Activity */}
             <div class="dashboard-layout-split">
               <div class="glass-panel chart-section">
@@ -633,34 +1065,19 @@ export default function App() {
                   Live Hero Activity Feed
                 </h3>
                 <div class="activity-list">
-                  <div class="activity-item">
-                    <span class="activity-icon">📢</span>
-                    <div class="activity-desc">
-                      <span class="activity-title">New issue reported in Infrastructure</span>
-                      <span class="activity-time">Just now</span>
-                    </div>
-                  </div>
-                  <div class="activity-item">
-                    <span class="activity-icon">✅</span>
-                    <div class="activity-desc">
-                      <span class="activity-title">Trash heap at Market cleared</span>
-                      <span class="activity-time">1 hour ago</span>
-                    </div>
-                  </div>
-                  <div class="activity-item">
-                    <span class="activity-icon">👍</span>
-                    <div class="activity-desc">
-                      <span class="activity-title">Water leak upvoted by 5 citizens</span>
-                      <span class="activity-time">3 hours ago</span>
-                    </div>
-                  </div>
-                  <div class="activity-item">
-                    <span class="activity-icon">🦸‍♂️</span>
-                    <div class="activity-desc">
-                      <span class="activity-title">AliceGreen unlocked badge Local Savior</span>
-                      <span class="activity-time">1 day ago</span>
-                    </div>
-                  </div>
+                  {activityFeed.length === 0 ? (
+                    <div class="activity-empty">No community activity yet.</div>
+                  ) : (
+                    activityFeed.map((activity) => (
+                      <div class="activity-item" key={activity.id}>
+                        <span class="activity-icon">{activity.icon}</span>
+                        <div class="activity-desc">
+                          <span class="activity-title">{activity.title}</span>
+                          <span class="activity-time">{formatRelativeTime(activity.time)}{activity.status ? ` � ${activity.status}` : ''}</span>
+                        </div>
+                      </div>
+                    ))
+                  )}
                 </div>
               </div>
             </div>
@@ -693,7 +1110,7 @@ export default function App() {
         {/* ----------------------------------------------------
             REPORT VIEW
             ---------------------------------------------------- */}
-        {currentView === 'report' && (
+        {currentView === 'report' && canReport && (
           <div class="page-container" style={{ maxWidth: '900px', margin: '0 auto' }}>
             <h2 style={{ marginBottom: '24px', fontSize: '1.8rem' }}>Report a Community Issue</h2>
             
@@ -854,7 +1271,7 @@ export default function App() {
               <div class="leaderboard-podium">
                 {/* 2nd place */}
                 <div class="podium-spot second">
-                  <div class="podium-avatar">{leaderboard[1].avatar}</div>
+                  <div class="podium-avatar">{getAvatarLabel(leaderboard[1].avatar, leaderboard[1].displayName)}</div>
                   <div class="podium-bar">
                     <span class="podium-rank">2</span>
                     <span class="podium-name">{leaderboard[1].displayName}</span>
@@ -866,7 +1283,7 @@ export default function App() {
                 <div class="podium-spot first">
                   <div class="podium-avatar">
                     <span class="podium-crown">👑</span>
-                    {leaderboard[0].avatar}
+                    {getAvatarLabel(leaderboard[0].avatar, leaderboard[0].displayName)}
                   </div>
                   <div class="podium-bar">
                     <span class="podium-rank">1</span>
@@ -877,7 +1294,7 @@ export default function App() {
 
                 {/* 3rd place */}
                 <div class="podium-spot third">
-                  <div class="podium-avatar">{leaderboard[2].avatar}</div>
+                  <div class="podium-avatar">{getAvatarLabel(leaderboard[2].avatar, leaderboard[2].displayName)}</div>
                   <div class="podium-bar">
                     <span class="podium-rank">3</span>
                     <span class="podium-name">{leaderboard[2].displayName}</span>
@@ -904,7 +1321,7 @@ export default function App() {
                       <td style={{ fontWeight: '700' }}>#{idx + 1}</td>
                       <td>
                         <div class="leaderboard-row-user">
-                          <span style={{ fontSize: '1.4rem' }}>{user.avatar}</span>
+                          <span class="leaderboard-row-avatar">{getAvatarLabel(user.avatar, user.displayName)}</span>
                           <span style={{ fontWeight: '500' }}>{user.displayName}</span>
                           {user.username === currentUser?.username && (
                             <span style={{ fontSize: '0.75rem', background: 'var(--color-primary)', padding: '2px 6px', borderRadius: '4px', color: 'white' }}>YOU</span>
@@ -930,8 +1347,8 @@ export default function App() {
 
             {/* Hero Summary Panel */}
             <div class="glass-panel" style={{ display: 'flex', gap: '30px', alignItems: 'center', marginBottom: '32px' }}>
-              <div style={{ fontSize: '4.5rem', width: '110px', height: '110px', background: 'rgba(255,255,255,0.02)', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', border: '2px solid var(--border-color)' }}>
-                {currentUser.avatar}
+              <div class="profile-avatar">
+                {getAvatarLabel(currentUser.avatar, currentUser.displayName)}
               </div>
               <div style={{ flexGrow: 1 }}>
                 <h3 style={{ fontSize: '1.5rem', marginBottom: '6px' }}>{currentUser.displayName}</h3>
@@ -1066,23 +1483,94 @@ export default function App() {
 
                 {/* Verification Panel (Voting) if active */}
                 {selectedIssue.status !== 'Resolved' && (
-                  <div class="glass-panel" style={{ background: 'rgba(255,255,255,0.01)', padding: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <div>
-                      <h5 style={{ fontWeight: '600' }}>Verify this problem?</h5>
-                      <p style={{ fontSize: '0.8rem', color: 'var(--text-low)' }}>
-                        Currently verified by {selectedIssue.upvoteCount} citizens. Needs 5 for verified consensus.
-                      </p>
+                  currentUser ? (
+                    canValidate && (
+                      <div class="glass-panel" style={{ background: 'rgba(255,255,255,0.01)', padding: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div>
+                          <h5 style={{ fontWeight: '600' }}>Verify this problem?</h5>
+                          <p style={{ fontSize: '0.8rem', color: 'var(--text-low)' }}>
+                            {selectedIssue.upvoteCount} verifications • {selectedIssue.fakeFlagCount || 0} fake flags
+                          </p>
+                        </div>
+                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                          <button
+                            class={`btn ${selectedIssue.upvotes.includes(currentUser?.username) ? 'btn-secondary' : 'btn-primary'}`}
+                            onClick={() => handleVerify(selectedIssue.id)}
+                            style={{ padding: '8px 16px', fontSize: '0.85rem' }}
+                            id="verify-issue-btn"
+                          >
+                            <ThumbsUp size={14} />
+                            <span>{selectedIssue.upvotes.includes(currentUser?.username) ? 'Withdraw Vote' : 'I Verify This'}</span>
+                          </button>
+                          <button
+                            class={`btn ${selectedIssue.fakeFlags?.includes(currentUser?.username) ? 'btn-secondary' : 'btn-danger'}`}
+                            onClick={() => handleFlagFake(selectedIssue.id)}
+                            style={{ padding: '8px 16px', fontSize: '0.85rem' }}
+                            id="flag-fake-btn"
+                          >
+                            <ShieldAlert size={14} />
+                            <span>{selectedIssue.fakeFlags?.includes(currentUser?.username) ? 'Remove Flag' : 'Flag as Fake'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  ) : (
+                    <div class="glass-panel" style={{ background: 'rgba(255,255,255,0.01)', padding: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div>
+                        <h5 style={{ fontWeight: '600' }}>Problem Verification</h5>
+                        <p style={{ fontSize: '0.8rem', color: 'var(--text-low)' }}>
+                          {selectedIssue.upvoteCount} verifications • {selectedIssue.fakeFlagCount || 0} fake flags
+                        </p>
+                      </div>
+                      <button
+                        class="btn btn-secondary"
+                        onClick={() => { setSelectedIssue(null); setCurrentView('login'); }}
+                        style={{ padding: '8px 16px', fontSize: '0.85rem' }}
+                      >
+                        Sign in to verify / flag
+                      </button>
                     </div>
-                    <button 
-                      class={`btn ${selectedIssue.upvotes.includes(currentUser?.username) ? 'btn-secondary' : 'btn-primary'}`} 
-                      onClick={() => handleVerify(selectedIssue.id)}
-                      style={{ padding: '8px 16px', fontSize: '0.85rem' }}
-                      id="verify-issue-btn"
-                    >
-                      <ThumbsUp size={14} />
-                      <span>{selectedIssue.upvotes.includes(currentUser?.username) ? 'Withdraw Vote' : 'I Verify This'}</span>
-                    </button>
-                  </div>
+                  )
+                )}
+
+                {selectedIssue.status === 'Resolved' && (
+                  currentUser ? (
+                    canValidate && (
+                      <div class="glass-panel" style={{ background: 'rgba(16,185,129,0.03)', padding: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div>
+                          <h5 style={{ fontWeight: '600' }}>Confirm this was resolved?</h5>
+                          <p style={{ fontSize: '0.8rem', color: 'var(--text-low)' }}>
+                            {selectedIssue.resolvedConfirmationCount || 0} citizens confirmed the closure.
+                          </p>
+                        </div>
+                        <button
+                          class={`btn ${selectedIssue.resolvedConfirmations?.includes(currentUser?.username) ? 'btn-secondary' : 'btn-success'}`}
+                          onClick={() => handleConfirmResolved(selectedIssue.id)}
+                          style={{ padding: '8px 16px', fontSize: '0.85rem' }}
+                          id="confirm-resolved-btn"
+                        >
+                          <Check size={14} />
+                          <span>{selectedIssue.resolvedConfirmations?.includes(currentUser?.username) ? 'Undo Confirm' : 'Confirm Resolved'}</span>
+                        </button>
+                      </div>
+                    )
+                  ) : (
+                    <div class="glass-panel" style={{ background: 'rgba(16,185,129,0.03)', padding: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div>
+                        <h5 style={{ fontWeight: '600' }}>Resolution Consensus</h5>
+                        <p style={{ fontSize: '0.8rem', color: 'var(--text-low)' }}>
+                          {selectedIssue.resolvedConfirmationCount || 0} citizens confirmed the closure.
+                        </p>
+                      </div>
+                      <button
+                        class="btn btn-secondary"
+                        onClick={() => { setSelectedIssue(null); setCurrentView('login'); }}
+                        style={{ padding: '8px 16px', fontSize: '0.85rem' }}
+                      >
+                        Sign in to confirm resolved
+                      </button>
+                      </div>
+                    )
                 )}
 
                 {/* Discussion Thread */}
@@ -1107,20 +1595,26 @@ export default function App() {
                     )}
                   </div>
 
-                  <form onSubmit={handleAddComment} class="comment-input-area">
-                    <input 
-                      type="text" 
-                      class="form-control" 
-                      placeholder="Ask a question or offer to coordinate repair..."
-                      value={commentText}
-                      onChange={(e) => setCommentText(e.target.value)}
-                      required
-                      id="comment-input"
-                    />
-                    <button type="submit" class="btn btn-primary" style={{ padding: '0 16px' }} id="comment-submit-btn">
-                      <Send size={14} />
-                    </button>
-                  </form>
+                  {currentUser ? (
+                    <form onSubmit={handleAddComment} class="comment-input-area">
+                      <input
+                        type="text"
+                        class="form-control"
+                        placeholder="Ask a question or offer to coordinate repair..."
+                        value={commentText}
+                        onChange={(e) => setCommentText(e.target.value)}
+                        required
+                        id="comment-input"
+                      />
+                      <button type="submit" class="btn btn-primary" style={{ padding: '0 16px' }} id="comment-submit-btn">
+                        <Send size={14} />
+                      </button>
+                    </form>
+                  ) : (
+                    <div style={{ marginTop: '16px', fontSize: '0.85rem', color: 'var(--text-low)', textAlign: 'center', background: 'rgba(255,255,255,0.01)', padding: '12px', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+                      Please <span style={{ color: 'var(--color-primary)', cursor: 'pointer', textDecoration: 'underline' }} onClick={() => { setSelectedIssue(null); setCurrentView('login'); }}>login</span> to participate in the community discussion.
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1138,7 +1632,7 @@ export default function App() {
                 </div>
 
                 {/* Worker/Admin Control - Resolve Box */}
-                {selectedIssue.status !== 'Resolved' && (
+                {selectedIssue.status !== 'Resolved' && canClose && (
                   <div class="glass-panel" style={{ border: '1px dashed rgba(16, 185, 129, 0.4)', background: 'rgba(16, 185, 129, 0.02)' }}>
                     <h4 style={{ color: 'var(--color-success)', fontSize: '0.9rem', marginBottom: '10px', display: 'flex', alignItems: 'center', gap: '6px' }}>
                       <span>🛠️</span>
